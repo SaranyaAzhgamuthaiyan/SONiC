@@ -88,8 +88,8 @@
 	* [4.3 Translib Initialization flow](#43-Translib-initialization-flow)
 	* [4.4 gNMI flow](#44-gNMI-flow)
 	* [4.5 CVL flow](#45-CVL-flow)
-    * [4.6 Bulk flow](#46-Bulk-flow)
-    * [4.7 Rollback flow](#47-Rollback-flow)
+	* [4.6 Bulk flow](#46-Bulk-flow)
+	* [4.7 Rollback flow](#47-Rollback-flow)
 * [5 Developer Work flow](#5-Developer-Work-flow)
     * [5.1 Developer work flow for custom (SONiC/CVL) YANG](#51-Developer-work-flow-for-custom-SONiCCVL-YANG)
         * [5.1.1 Define Config Validation YANG schema](#511-Define-Config-Validation-YANG-schema)
@@ -1276,15 +1276,30 @@ App Interface helps in identifying the App module responsible for servicing the 
 
 Translib request handlers use the App interface to get all the App module information depending on the incoming path as part of the requests.
 
-A new interface, named getNamespace, has been introduced in appInterface to retrieve the namespace associated with a YANG node's XPath.  All applications including common app will define the wrapper function which will invoke the actual getNamespace function associated with yang node which is defined in the transformation of corresponding yang module.
+An optional interface, namespaceApp, is used to retrieve the namespace associated with a YANG node's XPath. It is separate from appInterface. App modules that need a namespace other than host, including CommonApp, implement this interface. Translib invokes getNamespace only when the App module implements the interface. An App module that does not implement it is served from the host namespace, and the transformer is not called.
 
-// Interface for all App Modules
-type appInterface interface {
-        initialize(data appData)
-        .
-        .
-        getNamespace(path string) ([]string, error)
-}   
+CommonApp implements getNamespace and invokes transformer.GetNamespace. Transformer runs the get-namespace callback defined for that yang node. The callback passes the entity string to db.GetMDBNameFromEntity, which resolves the namespace from entity_namespace.json. Refer section 3.2.2.7.5.
+
+Prepare phase, rollback and CVL validate are also optional interfaces. Translib invokes them only when the App module implements the corresponding interface. If the App module does not implement the interface, Translib skips the call.
+
+getNamespace returns a list of NamespacePayload. The structure is defined in section 3.2.2.7.7.
+
+// Optional interfaces, separate from appInterface
+type namespaceApp interface {
+        getNamespace(path string) ([]NamespacePayload, error)
+}
+
+type preparePhaseApp interface {
+        processPreparePhase(d *db.DB, ckey string) error
+}
+
+type rollbackApp interface {
+        rollback(d *db.DB) error
+}
+
+type cvlValidateApp interface {
+        processCVLValidate(d *db.DB) error
+} 
 
 ###### 3.2.2.6.2 Translib Request Handler
 
@@ -1805,39 +1820,28 @@ At Transformer init, it loads YANG modules pertaining to the applications. Trans
 Below structure is defined for the transformer spec:
 
 ```YANG
-type yangXpathInfo struct {
-	tableName          *string
-	xfmrTbl            *string
-	childTable         []string
-	yangEntry          *yang.Entry
-	keyXpath           map[int]*[]string
-	delim              string
-	fieldName          string
-	xfmrFunc           string
-	xfmrField          string
-	validateFunc       string
-	xfmrKey            string
-	keyName            *string
-	dbIndex            db.DBNum
-	keyLevel           uint8
-	isKey              bool
-	defVal             string
-	tblOwner           *bool
-	hasChildSubTree    bool
-	hasNonTerminalNode bool
-	subscribeMinIntvl  int
-	cascadeDel         int8
-	virtualTbl         *bool
-	nameWithMod        *string
-	operationalQP      bool
-	hasChildOpertnlNd  bool
-	yangType           yangElementType
-	xfmrPath           string
-	compositeFields    []string
-	dbKeyCompCnt       int
-	subscriptionFlags  utils.Bits
-	isDataSrcDynamic   *bool
-	isRefByKey         bool
+type yangXpathInfo  struct {
+    yangDataType   string
+    tableName      *string
+    xfmrTbl        *string
+    childTable      []string
+    dbEntry        *yang.Entry
+    yangEntry      *yang.Entry
+    keyXpath       map[int]*[]string
+    delim          string
+    fieldName      string
+    xfmrFunc       string
+    xfmrField      string
+    xfmrPost       string
+    validateFunc   string
+    rpcFunc        string
+    xfmrKey        string
+    keyName        *string
+    dbIndex        db.DBNum
+    keyLevel       int
+    isKey          bool
+    defVal         string
+    hasChildSubTree bool
     namespaceFunc  string
 }
 ```
@@ -1848,7 +1852,7 @@ Transformer has a built-in default transformer method to perform static, simple 
 
 Additionally, for more complex translations of non-ABNF YANG models, i.e. OpenConfig models, Transformer also allows developers to overload the default method by specifying a callback fucntion in YANG extensions, to perform translations with developer-supplied translation codes as callback functions. Transformer dynamically invokes those functions instead of using default method. Each transformer callback must be defined to support two-way translation, i.e, YangToDb_<transformer_callback> and DbToYang_<transformer_callback>, which are invoked by Transformer core.
 
-Transformer also has callback function in YANG extensions to get namespace associated with the uri path. This will be mainly useful in case of Multi ASIC platform with multiple Redis DBs. The namespace callback function will be specific to every YANG model defined with its annotations. Translib/transformer shall use "HOST" DB as default for YANG models without namespace extension defined.
+Transformer also has callback function in YANG extensions to get namespace associated with the uri path. This will be mainly useful in case of Multi ASIC platform with multiple Redis DBs. The callback is invoked only when the servicing App module implements the optional namespace interface. The namespace callback function will be specific to every YANG model defined with its annotations. The callback passes the entity string to db.GetMDBNameFromEntity, which matches entity_namespace.json. Exact names are checked first, then the first matching rule. An App module that does not implement the optional interface never reaches the callback, and the request is served from the host namespace. Translib/transformer shall serve the request from the host namespace for YANG models without namespace extension defined, and also when entity_namespace.json has no matching entry. On a single ASIC platform, DBNameBySlot selects the host namespace even when a rule matches.
 Note: getNameSpace can be defined at top level, however it is not recommended to override/terminate at its descendant objects.
 
 ###### 3.2.2.7.3 Process
@@ -1866,8 +1870,6 @@ CRUD requests (configuration) are processed via the following steps:
 9. Invoke any annotated post-Transformer functions
 10. Transformer aggregates the results to returns to App module
 11. App module proceeds to update DB to ensure DB update in the order learnt from step 2
-
-    Refer [model based REPLACE & DELETE in Transformer](Management_Framework_Transformer_Component_Support_For_Model_based_Replace_And_Delete.md) for more details on REPLACE/PUT & DELETE processing.
 
 GET requests are processed via the following steps:
 1. App module asks the transformer to translate the URL to the keyspec to the query target
@@ -1903,14 +1905,18 @@ The translation hints are defined as YANG extensions to support simple table/fie
 
 ----------
 
-1. `sonic-ext:table-name [string]`:
+1. `sonic-ext:table-name [string]`: 
 Map a YANG container/list to TABLE name, processed by the default transformer method. Argument is a table name statically mapped to the given YANG container or list node.
 The table-name is inherited to all descendant nodes unless another one is defined.
 
-2. `sonic-ext:field-name [string]`:
+2. `sonic-ext:field-name [string]`: 
 Map a YANG leafy - leaf or leaf-list - node to FIELD name, processed by the default transformer method
 
-3. `sonic-ext:key-name [string]`:
+3. `sonic-ext:key-delimiter [string]`: 
+Override the default key delimiters used in Redis DB, processed by the default transformer method.
+Default delimiters are used by Transformer unless the extension is defined - CONFIG_DB: "&#124;", APPL_DB: "&#58;", ASIC_DB: "&#124;", COUNTERS_DB: "&#58;", FLEX_COUNTER_DB: "&#124;", STATE_DB: "&#124;"
+
+4. `sonic-ext:key-name [string]`: 
 Fixed key name, used for YANG container mapped to TABLE with a fixed key, processed by the default transformer method. Used to define a fixed key, mainly for container mapped to TABLE key
 e.g. Redis can have a hash “STP|GLOBAL”
 ```YANG
@@ -1918,48 +1924,61 @@ container global
    sonic-ext:table-name “STP”
    sonic-ext:key-name “GLOBAL”
 ```
-4. `sonic-ext:key-transformer [function]`:
+5. `sonic-ext:key-transformer [function]`: 
 Overloading default method with a callback to generate DB keys(s), used when the key values in a YANG list are different from ones in DB TABLE.
 A pair of callbacks should be implemented to support 2 way translation - **YangToDB***function*, **DbToYang***function*
 
-5. `sonic-ext:field-transformer [function]`:
+6. `sonic-ext:field-transformer [function]`: 
 Overloading default method with a callback to generate FIELD value, used when the leaf/leaf-list values defined in a YANG list are different from the field values in DB.
 A pair of callbacks should be implemented to support 2 way translation - **YangToDB***function*, **DbToYang***function*
 
-6. `sonic-ext:subtree-transformer [function]`:
+7. `sonic-ext:subtree-transformer [function]`: 
 Overloading default method with a callback for the current subtree, allows the sub-tree transformer to take full control of translation. Note that, if any other extensions, e.g. table-name etc., are annotated to the nodes on the subtree, they are not effective.
 The subtree-transformer is inherited to all descendant nodes unless another one is defined, i.e. the scope of subtree-transformer callback is limited to the current and descendant nodes along the YANG path until a new subtree transformer is annotated.
 A pair of callbacks should be implemented to support 2 way translation - **YangToDB***function*, **DbToYang***function*
 
-7. `sonic-ext:db-name [string]`:
+8. `sonic-ext:db-name [string]`: 
 DB name to access data – “APPL_DB”, “ASIC_DB”, “COUNTERS_DB”, “CONFIG_DB”, “FLEX_COUNTER_DB”, “STATE_DB”. The default db-name is CONFIG_DB, Used for GET operation to non CONFIG_DB, applicable only to SONiC YANG. Processed by Transformer core to traverse database.
 The db-name is inherited to all descendant nodes unless another one. Must be defined with the table-name
 
-8. `sonic-ext:post-transformer [function]`:
+9. `sonic-ext:post-transformer [function]`: 
 A special hook to update the DB requests right before passing to common-app, analogous to the postponed YangToDB subtree callback that is invoked at the very end by the Transformer.
 Used to add/update additional data to the maps returned from Transformer before passing to common-app, e.g. add a default acl rule 
 Note that the post-transformer can be annotated only to the top-level container(s) within each module, and called once for the given node during translation
 
-9. `sonic-ext:table-transformer [function]`:
+10. `sonic-ext:table-transformer [function]`: 
 Dynamically map a YANG container/list to TABLE name(s), allows the table-transformer to map a YANG list/container to table names.
 Used to dynamically map a YANG list/container to table names based on URI and payload.
 The table-transformer is inherited to all descendant nodes unless another one is defined
 
-10. `sonic-ext:validate-xfmr [function]`:
-A special hook to validate if a YANG node hierarchy should be traversed when traversal is being done to service a SET/GET request from a specific parent YANG node.Typically used to check the “when” condition to validate YANG node among multiple nodes to choose only valid nodes from sibling nodes in agien yang hierarchy.
+11. `sonic-ext:get-validate [function]`: 
+A special hook to validate YANG nodes, to populate data read from database, allows developers to instruct Transformer to choose a YANG node among multiple nodes, while constructing the response payload. 
+Typically used to check the “when” condition to validate YANG node among multiple nodes to choose only valid nodes from sibling nodes.
 
-11. `sonic-ext:table-owner:false [boolean]`:
-This annotation is useful in cases where DB table has data not only from the mapped yang node in the request, but also from host or another yang and a REPLACE/DELETE operation should not act on the whole instance/table-entry but just a subset of attributes/fields.
-Refer [model based REPLACE & DELETE in Transformer](Management_Framework_Transformer_Component_Support_For_Model_based_Replace_And_Delete.md) for more details and dynamic version of annotation.
+12. `sonic-ext:get-namespace [function]`: 
+Multiple DB extension, populates associated namespaces with the YANG path.
+Used by Translib service to get all DB's associated with the YANG path. This callback is reached only when the App module implements the optional namespace interface. CommonApp implements it. An App module that does not implement the interface is served from the host namespace. On a single ASIC platform the callback still runs, and DBNameBySlot selects the host namespace when NumAsic is 1.
+The callback does not parse the entity name. It passes the entity string from the URI key or the YGOT tree to db.GetMDBNameFromEntity.
+GetMDBNameFromEntity is the only path used to derive the namespace. It reads the platform file entity_namespace.json.
+The file is added as device/<vendor>/<platform>/entity_namespace.json in the build tree and is installed at /usr/share/sonic/platform/entity_namespace.json. The runtime path can be overridden with the environment variable ENTITY_NAMESPACE_CONFIG_PATH.
+names is checked first. It maps an exact entity string to a namespace, for example AMPLIFIER-1-1-1 to asic0. rules is an ordered list of regex. The first match wins. A rule gives either a fixed namespace, or slot_group with an optional slot_offset. The captured number plus the offset is the slot, starting from 1, and the namespace is asic{slot-1}.
+When GetMDBNameFromEntity cannot resolve a namespace, the request is served from the host namespace. This includes a missing, unreadable or empty file, no matching name or rule, a non-string entity, a slot group that does not capture a number, and a namespace that is not loaded.
+names is checked before rules. In the sample below, AMPLIFIER-1-1-1 comes from names. The rule applies to a name that is not listed, such as AMPLIFIER-1-1-2. Slot 1 maps to asic0 when that namespace is loaded. Numeric YANG keys are converted to a string by the transformer before the lookup. Logical channel uses CH followed by the index, operational mode uses MODE followed by the mode id, and media channel uses the index as is. The string is used only for the lookup.
 
-12. `sonic-ext:virtual-table:true [boolean]`:
-This annotation is useful where there is no matching table in the DB schema for a yang node, however that node needs to be traversed to reach the child yang hierarchy where DB mappings exist.
-Refer [model based REPLACE & DELETE in Transformer](Management_Framework_Transformer_Component_Support_For_Model_based_Replace_And_Delete.md) for more details and dynamic version of annotation.
-
-13. `sonic-ext:get-namespace [function]`:
-Multiple DB extension, populates associated namespaces with the YANG path
-Used by Translib service to get all DB's associated with the YANG path. In case of single DB, this extension shall not be used.
-Namespace yang extension shall allow override capability to allow product specific customizations 
+```json
+{
+  "names": {
+    "AMPLIFIER-1-1-1": "asic0"
+  },
+  "rules": [
+    {
+      "match": "^AMPLIFIER-\\d+-(\\d+)-",
+      "slot_group": 1,
+      "slot_offset": 0
+    }
+  ]
+}
+```
 ```Sample annotation
 get-namespace annotation sample for openconfig-optical-amplifier yang support: 
 
@@ -2185,34 +2204,27 @@ func GetAndXlateFromDB(xpath string, uri *ygot.GoStruct, dbs [db.MaxDB]*db.DB) (
 func GetNamespace(uri string, ygotRoot *ygot.GoStruct, body []byte) ([]NamespacePayload, error) {}
 ```
 
+GetNamespace looks up the sonic-ext:get-namespace callback for the path. The callback calls db.GetMDBNameFromEntity, which resolves the entity from entity_namespace.json.
+
 ###### 3.2.2.7.7 Overloaded Methods
 
 The function prototypes for external transformer callbacks are defined in the following-
 
 ```go
 type XfmrParams struct {
-	d                    *db.DB
-	dbs                  [db.MaxDB]*db.DB
-	curDb                db.DBNum
-	ygRoot               *ygot.GoStruct
-	xpath                string // flattened yang xpath of uri with uri predicates stripped off
-	uri                  string
-	requestUri           string //original uri using which a curl/NBI request is made
-	oper                 Operation
-	table                string
-	key                  string
-	dbDataMap            *map[db.DBNum]map[string]map[string]db.Value
-	subOpDataMap         map[Operation]*RedisDbMap // used to add an in-flight data with a sub-op
-	param                interface{}
-	txCache              *sync.Map
-	skipOrdTblChk        *bool
-	isVirtualTbl         *bool
-	yangDefValMap        map[string]map[string]db.Value
-	queryParams          QueryParams
-	pruneDone            *bool
-	invokeCRUSubtreeOnce *bool
-	ctxt                 context.Context
-    isNotTblOwner        *bool
+        d *db.DB
+        dbs [db.MaxDB]*db.DB
+        curDb db.DBNum
+        ygRoot *ygot.GoStruct
+        uri string
+        requestUri string //original uri using which a curl/NBI request is made
+        oper int
+        key string
+        dbDataMap *map[db.DBNum]map[string]map[string]db.Value
+        subOpDataMap map[int]*RedisDbMap // used to add an in-flight data with a sub-op
+        param interface{}
+        txCache *sync.Map
+        skipOrdTblChk *bool
 }
 
 /**
@@ -2272,11 +2284,12 @@ type ValidateCallpoint func (inParams XfmrParams) (bool)
  **/
 type RpcCallpoint func (body []byte, dbs [db.MaxDB]*db.DB) ([]byte, error)
 /**
- * PostXfmrFunc type is defined to use for handling cases where application want to override the final translation generated at the end of CRUD operation
- * Param: XfmrParams structure having database pointers, current db, operation, DB data in multidimensional map resulting from the CRUD operation, YgotRoot, uri
- * Return: error
+ * PostXfmrFunc type is defined to use for handling any default handling operations required as part of the CREATE
+ * Transformer function definition.
+ * Param: XfmrParams structure having database pointers, current db, operation, DB data in multidimensional map, YgotRoot, uri
+ * Return: multi dimensional map to hold the DB data, error
  **/
-type PostXfmrFunc func (inParams XfmrParams) error
+type PostXfmrFunc func (inParams XfmrParams) (map[string]map[string]db.Value, error)
 /**
  * TableXfmrFunc type is defined to use for table transformer function for dynamic derviation of redis table.
  * Param: XfmrParams structure having database pointers, current db, operation, DB data in multidimensional map, YgotRoot, uri
@@ -2640,10 +2653,10 @@ mechanism for the app specific configuration.
 9. Initialize the APP module with request data
 10. App module caches the incoming data into the app structure.
 11. App module returns after initializing local data.
-12. Translib infra invokes App module getNamespace() API to get namespace associated with the ygot and path.
-13. App module invokes transformer service getNamespaceMapping() to retrieve namespace based on Yang model.
-14. Transformer invokes Yang model-based exception to retrieve the namespace associated with ygot and URI.
-15. Transformer returns namespace associated with the ygot and URI.
+12. Translib infra invokes getAppNamespace of the App module to get namespace associated with the ygot and path. This is an optional interface.
+13. If the App module does not implement the optional interface, the request is served from the host namespace and steps 14-16 are not performed.
+14. CommonApp invokes transformer GetNamespace based on the Yang model.
+15. Transformer invokes the Yang model get-namespace callback. The callback passes the entity string to db.GetMDBNameFromEntity, which looks up entity_namespace.json. If there is no matching entry, the request is served from the host namespace.
 16. App module returns namespace.
 17. Loop through all Payloads
     1. Initialize the APP module with request data
@@ -2652,7 +2665,7 @@ mechanism for the app specific configuration.
     4. Get DB for the selected payload namespace
     5. App module calls Transformer function to translate the request from cached YGOT structures into Redis ABNF format. It also gets all the keys that will be affected as part of this request.
     6. App module returns the list of keys along with the status.
-    7. Translib then invokes the processValidate() API on the App module. 
+    7. Translib then invokes the processValidate() API on the App module, if the App module implements the optional CVL validate interface. Otherwise the call is skipped. 
     8. App modules perform validation of the translated data to the DB access layer.
     9. DB access layer validates the operation using CVL.
     10. Status being returned from DB access layer.
@@ -2664,7 +2677,7 @@ mechanism for the app specific configuration.
 	4. DB access layer performs a WATCH of all the keys in the Redis DB.
 	5. Status being returned from Redis.
 	6. Status being returned from DB access layer.
-	7. Translib then invokes the prepareUpdate() API on the App module (Only if Rollback is Enabled). For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
+	7. Translib then invokes the prepareUpdate() API on the App module (Only if Rollback is Enabled). The call is skipped when the App module does not implement the optional prepare interface. For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
 	8. Translib invokes the processWrite() API on the App module.
 		1. App modules perform actual writes of the translated data to the DB access layer.
 		2. DB access layer caches the writes .
@@ -2705,9 +2718,9 @@ mechanism for the app specific configuration.
 5. Translib infra gets the App module corresponding to the incoming uri.
 6. Translib infra calls the initialize function of the App module with the YGOT structures and path. App module caches them.
 7. Status retuned from App module.
-8. Translib infra calls the getNamespace function of the App module with the uri path, to get all DB namespace associated with the uri path
-9. App module queries Transformer to get all namespace associated with the uri path
-10. Transformer shall use Yang specific "Transformer Spec" to get all namespace associated with uri path
+8. Translib infra calls getAppNamespace of the App module with the uri path, to get all DB namespace associated with the uri path. This is an optional interface. An App module that does not implement it is served from the host namespace.
+9. CommonApp queries Transformer GetNamespace to get all namespace associated with the uri path
+10. Transformer shall invoke the Yang specific get-namespace callback. The callback passes the entity string to db.GetMDBNameFromEntity, which looks up entity_namespace.json. If there is no matching entry, the request is served from the host namespace.
 11. Transformer return namespace associated with the uri path
 12. App module return namespace retrived by the transformer layer
 13. Translib infra gets all the namespaces available in the platform, loops through each of the namespace associated with the uri path as recieved in earlier step
@@ -2759,9 +2772,9 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
 5. Translib infra calls the initialize function of the App module with the YGOT structures, path and payload.
 6. App module caches the incoming data into the app structure.
 7. App module returns after initializing local data
-8. Translib infra invokes getNameSpace API of the App module
-9. App module invokes getNameSpaceMapping Transformer API
-10. Transformer invokes Yang model specific getNameSpace annotation function
+8. Translib infra invokes getAppNamespace of the App module. This is an optional interface. An App module that does not implement it is served from the host namespace.
+9. CommonApp invokes transformer GetNamespace
+10. Transformer invokes the Yang model get-namespace callback. The callback passes the entity string to db.GetMDBNameFromEntity, which looks up entity_namespace.json. If there is no matching entry, the request is served from the host namespace.
 11. Transformer returns the namespace associated with the uri path
 12. App module returns namespace associated with the uri path
 13. Iterate through all payloads, Translib infra calls the initialize function of the App module with the YGOT structures, path and payload.
@@ -2809,10 +2822,10 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
 9. Translib infra calls the initialize function of the App module with the YGOT structures, path and payload.
 10. App module caches the incoming data into the app structure.
 11. App module returns after initializing local data.
-12. Translib infra invoke App module getNamespace API (introduced in app interface) to get namespace associated with the uri.
-13. App module invokes transformer service getNamespaceMapping to retrieve namespace based on Yang model.
-14. Transformer invokes Yang model based exception to retrieve the namespace associated with uri.
-15. Transformer returns namespace associated with the uri.
+12. Translib infra invoke getAppNamespace of the App module to get namespace associated with the uri. This is an optional interface.
+13. If the App module does not implement the optional interface, the request is served from the host namespace and steps 14-16 are not performed.
+14. CommonApp invokes transformer GetNamespace based on the Yang model.
+15. Transformer invokes the Yang model get-namespace callback. The callback passes the entity string to db.GetMDBNameFromEntity, which looks up entity_namespace.json. If there is no matching entry, the request is served from the host namespace.
 16. App module returns namespace.
 17. Loop through all Requests and payloads
     1. Translib infra calls the initialize function of the App module with the YGOT structures, path and payload.
@@ -2821,7 +2834,7 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
     4. Get the Config DB for the selected Namespace
     5. Module calls Transformer function to translate the request from cached YGOT structures into Redis ABNF format. It also gets all the keys that will be affected as part of this request.
     6. App module returns the list of keys along with the status.
-    7. Translib then invokes the process Validate API on the App module.
+    7. Translib then invokes the process Validate API on the App module, if the App module implements the optional CVL validate interface. Otherwise the call is skipped.
     8. App modules perform validation of the translated data to the DB access layer.
     9. DB access layer validates the operation using CVL.
     10. Status being returned from DB access layer.
@@ -2833,7 +2846,7 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
 	4. DB access layer performs a WATCH of all the keys in the Redis DB.
 	5. Status being returned from Redis.
 	6. Status being returned from DB access layer.
-	7. Translib then invokes the prepareUpdate() API on the App module (If Rollback is Enabled). For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
+	7. Translib then invokes the prepareUpdate() API on the App module (If Rollback is Enabled). The call is skipped when the App module does not implement the optional prepare interface. For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
 	8. Translib invokes the processWrite() API on the App module.
 		1. App modules perform actual writes of the translated data to the DB access layer.
 		2. DB access layer caches the writes.
@@ -2866,10 +2879,10 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
 9. Initialize the APP module with request data
 10. App module caches the incoming data into the app structure.
 11. App module returns after initializing local data.
-12. Translib infra invokes App module getNamespace() API to get namespace associated with the ygot and path.
-13. App module invokes transformer service getNamespaceMapping() to retrieve namespace based on Yang model.
-14. Transformer invokes Yang model-based exception to retrieve the namespace associated with ygot and URI.
-15. Transformer returns namespace associated with the ygot and URI.
+12. Translib infra invokes getAppNamespace of the App module to get namespace associated with the ygot and path. This is an optional interface.
+13. If the App module does not implement the optional interface, the request is served from the host namespace and steps 14-16 are not performed.
+14. CommonApp invokes transformer GetNamespace based on the Yang model.
+15. Transformer invokes the Yang model get-namespace callback. The callback passes the entity string to db.GetMDBNameFromEntity, which looks up entity_namespace.json. If there is no matching entry, the request is served from the host namespace.
 16. App module returns namespace.
 17. Loop through all Payloads
     1. Initialize the APP module with request data
@@ -2878,7 +2891,7 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
     4. Get DB for the selected payload namespace
     5. App module calls Transformer function to translate the request from cached YGOT structures into Redis ABNF format. It also gets all the keys that will be affected as part of this request.
     6. App module returns the list of keys along with the status.
-    7. Translib then invokes the processValidate() API on the App module. 
+    7. Translib then invokes the processValidate() API on the App module, if the App module implements the optional CVL validate interface. Otherwise the call is skipped. 
     8. App modules perform validation of the translated data to the DB access layer.
     9. DB access layer validates the operation using CVL.
     10. Status being returned from DB access layer.
@@ -2890,8 +2903,8 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
     4. DB access layer performs a WATCH of all the keys in the Redis DB.
     5. Status being returned from Redis.
     6. Status being returned from DB access layer.
-    7. Translib then invokes the prepareUpdate() API on the App module (Only if Rollback is Enabled). For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
-        1. Translib invokes the prepareUpdate() API for the keys
+    7. Translib then invokes the prepareUpdate() API on the App module (Only if Rollback is Enabled). The call is skipped when the App module does not implement the optional prepare interface. For Update, Replace, or Delete operations keys are constructed based on the original request keys and existing row entry of corresponding key is fetched from database and the following (table_name, key, row entry, operation) are written in a backup file based on namespace. For Create, only the key and table_name and operation is written in the backup file.
+        1. Translib invokes the prepareUpdate() API for the keys, if the App module implements the optional prepare interface. Otherwise the call is skipped.
 	    2. App modules perform operation of taking backup data in the backup file.
 	    3. Status being returned from file write.
 	    4. Status being returned from App module.
@@ -2921,7 +2934,7 @@ Above is the sequence diagram explaining the CVL steps. Note that interaction be
     3. Non-commited DB and committed DB (Without Rollback) Abort: Status returned from Redis.
     4. Non-commited DB and committed DB (Without Rollback) Abort: Status returned from DB access layer
     5. Commited DB (Rollback is Enabled): Revert modified entry by reading backup data from backup file
-    6. App modules invokes data read from backup file for corresponding keys.
+    6. Translib invokes rollback on the App module when it implements the optional rollback interface. CommonApp invokes data read from backup file for corresponding keys. An App module that does not implement the interface is skipped.
     7. Status is being returned from file read.
     8. Status is being returned from App module.
     9. Translib invokes the processWrite() API for Prep_keys
